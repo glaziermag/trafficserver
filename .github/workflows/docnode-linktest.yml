@@ -1,8 +1,16 @@
 name: DocNode fuzz target link test
 
-# Fork-only experiment: does a DocNode-only fuzz target link without tsapi?
-# Runs on a native x86_64 ubuntu runner (free for public repos), which is the
-# platform ATS actually targets — unlike an emulated arm64 container.
+# Fork-only experiment: can EsiLib::DocNodeList::unpack be fuzzed WITHOUT linking tsapi?
+#
+# fuzz_esi is disabled upstream ("Need to rewrite the ESI Parser to remove dependencies
+# on TS API") and its link line pulled in tsapi. This tests whether a DocNode-only
+# target avoids that.
+#
+# Deliberately does NOT use -DENABLE_FUZZING=ON: that declares fuzz_http3frame, which
+# unconditionally links ts::quic and so drags in the whole BoringSSL/quiche h3 toolchain.
+# We only need esi-common + tscore built, then link the harness by hand.
+#
+# Runs on native x86_64 ubuntu (free on public repos) rather than emulated arm64 locally.
 on:
   push:
     branches: [fuzz/esi-docnode]
@@ -24,52 +32,67 @@ jobs:
             libssl-dev libpcre2-dev zlib1g-dev libcap-dev \
             libhwloc-dev libc-ares-dev bison flex pkg-config
 
-      - name: Configure
-        env:
-          LIB_FUZZING_ENGINE: -fsanitize=fuzzer
+      # Use the project's own Ubuntu CI preset rather than hand-rolled flags.
+      # Hand-rolling broke twice: -DENABLE_FUZZING=ON declares fuzz_http3frame,
+      # which unconditionally links ts::quic and needs the whole h3 toolchain.
+      - name: Configure via project preset
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DENABLE_FUZZING=ON \
-            -DENABLE_QUICHE=OFF \
-            -DENABLE_POSIX_CAP=OFF \
-            -DENABLE_HWLOC=OFF \
-            -DENABLE_JEMALLOC=OFF \
-            -DENABLE_LUAJIT=OFF
+          cmake --list-presets
+          cmake --preset ci-ubuntu -B build || {
+            echo "ci-ubuntu preset failed; falling back to default preset"
+            cmake --preset default -B build
+          }
 
-      # Build ONLY this target, and do NOT use --ignore-errors.
-      # The upstream oss-fuzz.sh uses `make --ignore-errors`, which turns a link
-      # failure into a silently-missing binary. Here a failure must fail the job.
-      - name: Build fuzz_esi_docnode (failures are fatal)
-        env:
-          LIB_FUZZING_ENGINE: -fsanitize=fuzzer
-        run: cmake --build build --target fuzz_esi_docnode 2>&1 | tee /tmp/build.log
-
-      - name: Assert the binary actually exists
+      - name: Build only esi-common and tscore
         run: |
-          bin=$(find build -name 'fuzz_esi_docnode' -type f | head -1)
-          if [ -z "$bin" ]; then
-            echo "::error::fuzz_esi_docnode was not produced — link failed"
-            grep -iE "undefined|error" /tmp/build.log | head -40
+          cmake --build build --target esi-common 2>&1 | tail -5
+          cmake --build build --target tscore      2>&1 | tail -5
+          echo "=== produced libraries ==="
+          find build -name 'libesi-common*' -o -name 'libtscore*' | head -10
+
+      - name: Link the DocNode harness by hand (no tsapi)
+        id: link
+        run: |
+          set -o pipefail
+          ESI=$(find build -name 'libesi-common*.a' | head -1)
+          CORE=$(find build -name 'libtscore*.a' | head -1)
+          APIDEFS=$(dirname "$(dirname "$(find build -name apidefs.h | head -1)")")
+          echo "esi-common: ${ESI:-MISSING}"
+          echo "tscore:     ${CORE:-MISSING}"
+          echo "apidefs inc: ${APIDEFS:-MISSING}"
+
+          # TSError is declared in ts/ts.h as C++ (NOT extern "C") — the stub must match
+          # that linkage or the mangled names will not resolve.
+          cat > /tmp/stub.cc <<'EOF'
+          #include <cstdarg>
+          void TSError(const char *fmt, ...) { (void)fmt; }
+          EOF
+
+          clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address -fuse-ld=lld \
+            -I plugins/esi/common -I include -I lib -I lib/swoc/include -I "$APIDEFS" \
+            tests/fuzzing/fuzz_esi_docnode.cc /tmp/stub.cc \
+            "$ESI" "$CORE" \
+            -o /tmp/fuzz_esi_docnode 2>&1 | tee /tmp/link.log | tail -40
+
+      - name: Assert the binary exists (exit code is not a gate here)
+        run: |
+          if [ ! -f /tmp/fuzz_esi_docnode ]; then
+            echo "::error::link failed — DocNode-only target does NOT build without tsapi"
+            grep -iE "undefined|error" /tmp/link.log | head -30
             exit 1
           fi
-          echo "binary: $bin"
-          echo "=== libraries it actually needs ==="
-          ldd "$bin" || true
-          echo "=== does it link tsapi? (the question) ==="
-          if ldd "$bin" 2>/dev/null | grep -qi tsapi; then
-            echo "LINKS TSAPI — the DocNode-only approach does NOT avoid it"
+          echo "LINKED. Shared libs it needs:"
+          ldd /tmp/fuzz_esi_docnode || true
+          if ldd /tmp/fuzz_esi_docnode 2>/dev/null | grep -qi tsapi; then
+            echo "RESULT: links tsapi — approach does not avoid it"
           else
-            echo "NO TSAPI — DocNode-only target links without the plugin API"
+            echo "RESULT: no tsapi — DocNode-only target links without the plugin API"
           fi
-          echo "bin=$bin" >> "$GITHUB_ENV"
 
       - name: Smoke run
-        run: |
-          "$bin" -max_total_time=30 -artifact_prefix=/tmp/ 2>&1 | tail -20 || true
+        run: /tmp/fuzz_esi_docnode -max_total_time=30 -artifact_prefix=/tmp/ 2>&1 | tail -25 || true
 
-      - name: Upload any crash artifacts
+      - name: Upload crash artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
