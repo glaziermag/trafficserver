@@ -47,6 +47,7 @@ jobs:
         run: |
           cmake --build build --target esi-common 2>&1 | tail -5
           cmake --build build --target tscore      2>&1 | tail -5
+          cmake --build build --target libswoc     2>&1 | tail -5
           echo "=== produced libraries ==="
           find build -name 'libesi-common*' -o -name 'libtscore*' | head -10
 
@@ -56,9 +57,13 @@ jobs:
           set -o pipefail
           ESI=$(find build -name 'libesi-common*.a' | head -1)
           CORE=$(find build -name 'libtscore*.a' | head -1)
+          # libswoc is a normal dependency here — fuzz_json and fuzz_rec_http
+          # link it too. It is NOT tsapi, which is the thing under test.
+          SWOC=$(find build -name 'libswoc*.a' -o -name 'libswoc.so*' | head -1)
           APIDEFS=$(dirname "$(dirname "$(find build -name apidefs.h | head -1)")")
           echo "esi-common: ${ESI:-MISSING}"
           echo "tscore:     ${CORE:-MISSING}"
+          echo "libswoc:    ${SWOC:-MISSING}"
           echo "apidefs inc: ${APIDEFS:-MISSING}"
 
           # TSError is declared in ts/ts.h as C++ (NOT extern "C") — the stub must match
@@ -71,7 +76,7 @@ jobs:
           clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address -fuse-ld=lld \
             -I plugins/esi/common -I include -I lib -I lib/swoc/include -I "$APIDEFS" \
             tests/fuzzing/fuzz_esi_docnode.cc /tmp/stub.cc \
-            "$ESI" "$CORE" \
+            "$ESI" "$CORE" "$SWOC" \
             -o /tmp/fuzz_esi_docnode 2>&1 | tee /tmp/link.log | tail -40
 
       - name: Assert the binary exists (exit code is not a gate here)
