@@ -1,0 +1,78 @@
+name: DocNode fuzz target link test
+
+# Fork-only experiment: does a DocNode-only fuzz target link without tsapi?
+# Runs on a native x86_64 ubuntu runner (free for public repos), which is the
+# platform ATS actually targets — unlike an emulated arm64 container.
+on:
+  push:
+    branches: [fuzz/esi-docnode]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  linktest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build clang lld \
+            libssl-dev libpcre2-dev zlib1g-dev libcap-dev \
+            libhwloc-dev libc-ares-dev bison flex pkg-config
+
+      - name: Configure
+        env:
+          LIB_FUZZING_ENGINE: -fsanitize=fuzzer
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DENABLE_FUZZING=ON \
+            -DENABLE_QUICHE=OFF \
+            -DENABLE_POSIX_CAP=OFF \
+            -DENABLE_HWLOC=OFF \
+            -DENABLE_JEMALLOC=OFF \
+            -DENABLE_LUAJIT=OFF
+
+      # Build ONLY this target, and do NOT use --ignore-errors.
+      # The upstream oss-fuzz.sh uses `make --ignore-errors`, which turns a link
+      # failure into a silently-missing binary. Here a failure must fail the job.
+      - name: Build fuzz_esi_docnode (failures are fatal)
+        env:
+          LIB_FUZZING_ENGINE: -fsanitize=fuzzer
+        run: cmake --build build --target fuzz_esi_docnode 2>&1 | tee /tmp/build.log
+
+      - name: Assert the binary actually exists
+        run: |
+          bin=$(find build -name 'fuzz_esi_docnode' -type f | head -1)
+          if [ -z "$bin" ]; then
+            echo "::error::fuzz_esi_docnode was not produced — link failed"
+            grep -iE "undefined|error" /tmp/build.log | head -40
+            exit 1
+          fi
+          echo "binary: $bin"
+          echo "=== libraries it actually needs ==="
+          ldd "$bin" || true
+          echo "=== does it link tsapi? (the question) ==="
+          if ldd "$bin" 2>/dev/null | grep -qi tsapi; then
+            echo "LINKS TSAPI — the DocNode-only approach does NOT avoid it"
+          else
+            echo "NO TSAPI — DocNode-only target links without the plugin API"
+          fi
+          echo "bin=$bin" >> "$GITHUB_ENV"
+
+      - name: Smoke run
+        run: |
+          "$bin" -max_total_time=30 -artifact_prefix=/tmp/ 2>&1 | tail -20 || true
+
+      - name: Upload any crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docnode-artifacts
+          path: /tmp/crash-*
+          if-no-files-found: ignore
