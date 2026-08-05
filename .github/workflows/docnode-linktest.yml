@@ -94,8 +94,26 @@ jobs:
             echo "RESULT: no tsapi — DocNode-only target links without the plugin API"
           fi
 
+      # libswoc links dynamically, so the .so must be on the runtime path.
+      # Separate "cannot execute" (a broken test) from "crashed" (a finding):
+      # a bare `|| true` here would hide the former, which it previously did.
       - name: Smoke run
-        run: /tmp/fuzz_esi_docnode -max_total_time=30 -artifact_prefix=/tmp/ 2>&1 | tail -25 || true
+        run: |
+          SWOCDIR=$(dirname "$(find build -name 'libswoc.so*' | head -1)")
+          export LD_LIBRARY_PATH="$SWOCDIR:${LD_LIBRARY_PATH:-}"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          if ! /tmp/fuzz_esi_docnode -runs=0 >/tmp/exec.log 2>&1; then
+            echo "::error::binary could not execute at all"
+            cat /tmp/exec.log
+            exit 1
+          fi
+          echo "binary executes. fuzzing 60s..."
+          set +e
+          /tmp/fuzz_esi_docnode -max_total_time=60 -artifact_prefix=/tmp/ 2>&1 | tail -30
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "libFuzzer exit=$rc  (non-zero here means a CRASH, i.e. a finding)"
+          ls -la /tmp/crash-* 2>/dev/null && echo "CRASH ARTIFACT PRODUCED" || echo "no crash in 60s"
 
       - name: Upload crash artifacts
         if: always()
